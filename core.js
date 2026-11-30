@@ -16,9 +16,34 @@ function cleanPages(pages){if(pages.length<2)return pages.join('\n');const key=x
 // 원문 그림문자 줄의 한글 명칭 → GHS 번호 (원 위의 불꽃을 불꽃보다 먼저 검사)
 const PICTO_WORDS=[[3,/원\s*위의?\s*불꽃|산화성/],[1,/폭발성|폭탄/],[2,/불꽃|인화성/],[4,/가스\s*실린더|고압\s*가스/],[5,/부식성/],[6,/해골|급성\s*독성/],[7,/감탄\s*부호|느낌표/],[8,/건강\s*유해|건강유해/],[9,/환경|수생/]];
 const NOT_VALUE=/^(?:[가-마]\.|[a-hA-H][.)](?=\s*[가-힣])|○|●|※|\*|그림|신호|유해|예방|\d+[.)]|해당\s*없음|자료\s*없음|없음$|N\/?A$|-+$|\(?\s*(?:입력|기재|작성))/i;
-function parse(raw){
+// 2항 제목 줄을 못 찾을 때(OCR이 회색 제목 띠를 놓치는 경우 등): 분류·경고표지 항목 줄부터 3항 전까지
+function section2Fallback(t){const rows=t.split('\n'),a=rows.findIndex(x=>/유해\s*[·ㆍ‧.\-]?\s*위험\s*성?\s*분류|경고\s*표지\s*항목|Hazard\s*classification/i.test(x));if(a<0)return '';const b=rows.findIndex((x,i)=>i>a&&/^\s*(?:(?:제\s*)?3\s*[.．、항]|SECTION\s*3\b|3\s+(?=구성|성분))/i.test(x));return rows.slice(a,b<0?undefined:b).join('\n')}
+// ---------- OCR(사진 PDF) 보정 ----------
+// 한글 두 글자 묶음 비교로 OCR 문장과 고시 문구가 얼마나 닮았는지(0~1)
+function bigrams(s){s=String(s).replace(/[^가-힣]/g,'');const m=new Map();for(let i=0;i<s.length-1;i++){const k=s.slice(i,i+2);m.set(k,(m.get(k)||0)+1)}return m}
+function similar(a,b){const A=bigrams(a),B=bigrams(b);let x=0,na=0,nb=0;for(const v of A.values())na+=v;for(const v of B.values())nb+=v;if(!na||!nb)return 0;for(const [k,v] of A)x+=Math.min(v,B.get(k)||0);return Math.max(2*x/(na+nb),.85*x/Math.min(na,nb))}
+const phraseBook=()=>globalThis.MSDSPhrases||{};
+// OCR은 H/P 글자를 숫자로 잘못 읽음(P261→2261, H302→1302). 줄 앞 코드 묶음의 끝 세 자리만 믿고, 뒤 문장과 가장 닮은 고시 문구로 H인지 P인지 정함.
+const OCR_LABEL=/^((?:[-•]\s*)?(?:예방\s*조치\s*문구|예\s*방|대\s*응|저\s*장|보\s*관|폐\s*기|페\s*기|유해\s*[·ㆍ‧.\-]?\s*위험\s*문구)\s*[:：]?\s*)/;
+function ocrFixCodes(text){const book=phraseBook();return String(text).split('\n').map(line=>{const lab=(line.match(OCR_LABEL)||['',''])[1],rest=line.slice(lab.length),m=rest.match(/^([^\s가-힣()]{3,6}(?:\s*\+\s*[^\s가-힣()+]{3,6})*)\s+(.*)$/);if(!m)return line;
+  const parts=m[1].split(/\s*\+\s*/).map(x=>x.match(/^(\D{0,2})\d{0,2}(\d{3})$/));if(parts.some(x=>!x))return line;const nums=parts.map(x=>x[2]),letter=(parts[0][1].match(/[HP]$/i)||[''])[0].toUpperCase(),body=m[2];
+  let best=null;for(const L of ['H','P']){const code=nums.map(n=>L+n).join('+');const ph=book[code];const sc=ph?similar(body,ph)+(letter===L?.15:0):(letter===L?.2:0);if(!best||sc>best.sc)best={code,sc}}
+  if(!best||(best.sc<.3&&!(letter&&parts[0][1].length===1&&/^[HP]$/i.test(parts[0][1]))))return line;return lab+best.code+' '+body}).join('\n')}
+// OCR로 읽은 문장 중 깨진 글자가 섞인 것은 같은 코드의 고시 표준 문구로 바꿈(코드와 충분히 닮았을 때만).
+// 깨진 낱말(영문 덩어리 등) 하나를, 옆 낱말을 표준 문구에서 찾아 그 자리 낱말로 채움. 모두 채웠을 때만 결과 사용.
+const GARBLED=/[A-Za-z]{2,}|[¢@&|©®]|[ㄱ-ㅎㅏ-ㅣ]/;
+function repairWords(body,ph){const key=w=>w.replace(/[^가-힣]/g,''),pw=ph.split(/\s+/),pk=pw.map(key),tw=body.split(/\s+/),fine=x=>x&&!/[…\/]/.test(x);let ok=true;
+ // 앞뒤 낱말이 둘 다 표준 문구에 있으면 둘이 가리키는 자리가 같아야 함(같은 낱말이 두 번 나오는 문구에서 엉뚱한 자리 방지)
+ const out=tw.map((w,k)=>{if(!GARBLED.test(w)||/[가-힣]{2,}/.test(w))return w;const nx=key(tw[k+1]||''),pv=key(tw[k-1]||''),jn=nx?pk.indexOf(nx):-1,jp=pv?pk.lastIndexOf(pv):-1;const a=jn>0?jn-1:-1,b=jp>=0&&jp<pw.length-1?jp+1:-1;const at=a>=0&&b>=0?(a===b?a:-1):(a>=0?a:b);if(at>=0&&fine(pw[at]))return pw[at];ok=false;return w});return ok?out.join(' '):null}
+function ocrPolish(list){const book=phraseBook(),suspect=[];let n=0;const out=lines(list).map(x=>{const m=x.match(/^([HP]\d{3}(?:\+[HP]\d{3})*)\s*(.*)$/);if(!m)return x;const body=m[2],ph=book[m[1]];const broken=/[A-Za-z]{2,}|[¢@&|©®]|[ㄱ-ㅎㅏ-ㅣ]/.test(body)||(ph&&similar(body,ph)<.5);if(!broken)return x;if(ph&&!/[…\/]/.test(ph)&&similar(body,ph)>=.35){n++;return m[1]+' '+ph}const fixed=ph&&similar(body,ph)>=.35&&repairWords(body,ph);if(fixed&&!GARBLED.test(fixed)){n++;return m[1]+' '+fixed}suspect.push(m[1]);return x});return {text:out.join('\n'),changed:n,suspect}}
+// 줄바꿈으로 낱말이 잘린 경우("취하" + "시오.") 붙였을 때 같은 코드의 고시 문구 낱말과 맞으면 띄우지 않고 붙임
+function joinCont(prev,next){const code=(prev.match(/^[HP]\d{3}(?:\+[HP]\d{3})*/)||[''])[0],ph=phraseBook()[code];if(ph&&/[가-힣]$/.test(prev)&&/^[가-힣]/.test(next)){const k=w=>w.replace(/[^가-힣]/g,''),glued=k(prev.split(' ').pop()+next.split(' ')[0]);if(ph.split(/\s+/).some(w=>k(w)===glued))return prev+next}return prev+' '+next}
+// OCR이 빠뜨린 가운뎃점·잘못 읽은 '흄' 바로잡기: 괄호 안이 아는 낱말로만 이뤄졌으면 '·'로 다시 이음
+const DOT_WORDS=['분진','흄','가스','미스트','증기','스프레이','보호장갑','보호의','보안경','안면보호구','보호복','안면보호대'];
+function ocrDots(text){return text.replace(/\(([^()\n]{4,60})\)/g,(all,inner)=>{const t=inner.replace(/흉/g,'흄').replace(/[^가-힣]/g,'');let i=0;const got=[];while(i<t.length){const w=DOT_WORDS.filter(w=>t.startsWith(w,i)).sort((a,b)=>b.length-a.length)[0];if(!w)return all;got.push(w);i+=w.length}return got.length>1?'('+got.join('·')+')':all})}
+function parse(raw,opt){opt=opt||{};
  const d=blank();d.raw=String(raw);const t=String(raw).replace(/\r/g,'').replace(/\f/g,'\n').replace(/[\t  ]+/g,' ').replace(/^\s*\d+\s*\/\s*\d+\s*$/gm,'').replace(/^\s*(?:page|페이지)?\s*\d+\s*(?:of|\/)\s*\d+\s*(?:page|페이지|쪽)?\s*$/gim,'').replace(/^\s*([가-힣])\s*\.\s*/gm,'$1. ');
- const first=section(t,1)||t,second=section(t,2);const get=(src,pattern)=>{const rows=src.split('\n');const re=new RegExp('^(?:[-•○●]\\s*)?(?:(?:[가-마]|[a-hA-H])[.)]\\s*)?(?:'+pattern+')\\s*(?:[:：]\\s*)?(.*)$','i');for(let i=0;i<rows.length;i++){const m=rows[i].trim().match(re);if(!m)continue;let v=m[1].trim();if(!v){v=(rows.slice(i+1).find(x=>x.trim())||'').trim()}v=v.replace(/^[-•]\s*/,'').trim();if(NOT_VALUE.test(v)||v.length>150)return '';return v}return ''};
+ const first=section(t,1)||t,second=section(t,2)||section2Fallback(t);const get=(src,pattern)=>{const rows=src.split('\n');const re=new RegExp('^(?:[-•○●]\\s*)?(?:(?:[가-마]|[a-hA-H])[.)]\\s*)?(?:'+pattern+')\\s*(?:[:：]\\s*)?(.*)$','i');for(let i=0;i<rows.length;i++){const m=rows[i].trim().match(re);if(!m)continue;let v=m[1].trim();if(!v){v=(rows.slice(i+1).find(x=>x.trim())||'').trim()}v=v.replace(/^[-•]\s*/,'').trim();if(NOT_VALUE.test(v)||v.length>150)return '';return v}return ''};
  d.name=get(first,'제품\\s*명|물질\\s*명|상품\\s*명|제품의?\\s*명칭|제품\\s*식별자|화학\\s*제품\\s*명|Product\\s*(?:name|identifier)|Trade\\s*name');
  d.supplier=get(first,'회사\\s*명|공급자\\s*명|제조자\\s*명|제조\\s*업체\\s*명|Company\\s*name');
  d.address=get(first,'주\\s*소|Address');
@@ -36,10 +61,11 @@ function parse(raw){
   if(/^(?:[가-마]\.\s*|[a-hA-H][.)]\s*(?=[가-힣(])|[○●■□]|\d+[)]|MSDS|물질안전보건자료|[-=_~─━*]{3,})/i.test(line)||line.includes('|')){dest=null;continue}
   const matches=[...line.matchAll(/\b[HP]\s*\d{3}(?:\s*\+\s*[HP]?\s*\d{3})*/g)];
   if(matches.length){for(let j=0;j<matches.length;j++){const m=matches[j];let part=line.slice(m.index,matches[j+1]?.index).trim().replace(/^([HP])\s+(\d)/,'$1$2').replace(/\s*\+\s*/g,'+').replace(/\s+([,.])/g,'$1');part=part.replace(/\+(\d)/g,'+'+part[0]+'$1');dest=part[0]==='H'?hs:ps;dest.push(part);cont=0}}
-  else if(dest&&cont<3&&(!/^(?:분류|그림|신호|유해|예방|대응|저장|폐기|NFPA|보건\s*[:：])/.test(line)||/(?:시오|십시오|하라|함|음|임)\s*\.?$/.test(line))){dest[dest.length-1]+=' '+line;cont++} // 한 문구에 이어붙이는 줄은 최대 3줄
+  else if(dest&&cont<3&&(!/^(?:분류|그림|신호|유해|예방|대응|저장|폐기|NFPA|보건\s*[:：])/.test(line)||/(?:시오|십시오|하라|함|음|임)\s*\.?$/.test(line))){dest[dest.length-1]=joinCont(dest[dest.length-1],line);cont++} // 한 문구에 이어붙이는 줄은 최대 3줄
   else dest=null
  }
  d.hazards=[...new Set(hs)].join('\n');d.precautions=[...new Set(ps)].join('\n');d.source='자동 추출 · 원문 대조 필요';
+ if(opt.ocr){const a=ocrPolish(d.hazards),b=ocrPolish(d.precautions);d.hazards=a.text;d.precautions=b.text;d.ocrPolished=a.changed+b.changed;d.ocrSuspect=[...a.suspect,...b.suspect];d.source='자동 추출(사진 글자 읽기 포함) · 원문 대조 필요'}
  d.extracted={hazards:lines(d.hazards),precautions:lines(d.precautions),pictosText:[...d.pictos],pictosImage:[],pictosUncertain:[],signal:d.signal,signalRaw:sig.slice(0,80),fields:{name:!!d.name,supplier:!!d.supplier,phone:!!d.phone,address:!!d.address,signal:!!d.signal}};
  return d;
 }
@@ -96,5 +122,5 @@ function normalize(d){let b=blank();for(const k of ['id','name','signal','hazard
  const pm=num(d.pictoMM,5,200);if(pm)b.pictoMM=pm;
  const e=d.extracted;if(e&&typeof e==='object'){const strs=a=>Array.isArray(a)?a.filter(x=>typeof x==='string').map(x=>x.slice(0,2000)).slice(0,300):[],ints=a=>Array.isArray(a)?[...new Set(a.filter(x=>Number.isInteger(x)&&x>=1&&x<=9))]:[];b.extracted={hazards:strs(e.hazards),precautions:strs(e.precautions),pictosText:ints(e.pictosText),pictosImage:ints(e.pictosImage),pictosUncertain:ints(e.pictosUncertain),signal:['위험','경고'].includes(e.signal)?e.signal:'',signalRaw:typeof e.signalRaw==='string'?e.signalRaw.slice(0,80):'',scan:e.scan===true,fields:e.fields&&typeof e.fields==='object'?Object.fromEntries(['name','supplier','phone','address','signal'].map(k=>[k,e.fields[k]===true])):{}}}
  return b}
-root.MSDS={PICTOS,blank,parse,cleanPages,orderedText,lines,esc,labelHTML,normalize,pRows,recommendedP,selectedP,compactActive,pSelectionErrors,PCATS,COMPACT_MIN};if(typeof module!=='undefined')module.exports=root.MSDS;
+root.MSDS={PICTOS,blank,parse,ocrPrep:x=>ocrDots(ocrFixCodes(x)),similar,cleanPages,orderedText,lines,esc,labelHTML,normalize,pRows,recommendedP,selectedP,compactActive,pSelectionErrors,PCATS,COMPACT_MIN};if(typeof module!=='undefined')module.exports=root.MSDS;
 })(globalThis);

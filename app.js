@@ -155,13 +155,22 @@ async function pdfText(file){
  if(!globalThis.pdfjsLib)throw Error('PDF 라이브러리 파일을 확인하세요.');pdfjsLib.GlobalWorkerOptions.workerSrc='vendor/pdf.worker.min.js';
  const pdf=await pdfjsLib.getDocument({data:new Uint8Array(await file.arrayBuffer()),cMapUrl:'vendor/cmaps/',cMapPacked:true,standardFontDataUrl:'vendor/standard_fonts/'}).promise;
  // 텍스트만 먼저(빠름). 페이지 렌더링·그림문자 분석은 이후 analyzePictos()에서.
- try{const pages=[];let readPages=0,chars=0;const max=Math.min(pdf.numPages,12);for(let n=1;n<=max;n++){
- setProgress(file.name+' · '+n+'/'+max+'쪽 글자 읽는 중…');const page=await pdf.getPage(n),content=await page.getTextContent(),text=M.orderedText(content.items);pages.push(text);readPages=n;chars+=text.replace(/\s/g,'').length;
+ try{const pages=[],imgPages=[],ocrPages=[];let readPages=0,chars=0,ocrError='';const max=Math.min(pdf.numPages,12);for(let n=1;n<=max;n++){
+ setProgress(file.name+' · '+n+'/'+max+'쪽 글자 읽는 중…');const page=await pdf.getPage(n),content=await page.getTextContent(),text=M.orderedText(content.items),pc=text.replace(/\s/g,'').length;pages.push(text);readPages=n;chars+=pc;if(pc<15)imgPages.push(n);
  if(/(?:^|\n)\s*(?:3\s*[.．]|SECTION\s*3\b)\s*(?:구성|성분|Composition)/i.test(text))break;
- }return {text:M.cleanPages(pages)+'\n',pdf,truncated:readPages<pdf.numPages,readPages,chars,scan:chars<Math.max(40,readPages*15)};}catch(e){await pdf.destroy();throw e}
+ }
+ // 사진으로 된 쪽(글자 없음)이 있고 2항 제목을 글자에서 못 찾으면, 앞쪽 사진 쪽만 OCR(최대 4쪽). 파일은 브라우저 밖으로 보내지 않음.
+ if(imgPages.length&&!/(?:^|\n)\s*(?:(?:제\s*)?2\s*[.．、항]|SECTION\s*2\b)/i.test(pages.join('\n'))){const todo=imgPages.slice(0,4);for(const [k,n] of todo.entries()){setProgress(file.name+' · 사진으로 된 '+n+'쪽 글자 읽는 중(OCR '+(k+1)+'/'+todo.length+')…'+(ocrEngine?'':' 처음 한 번은 글자 읽기 데이터(약 13MB)를 받느라 조금 더 걸립니다.'));try{const tx=M.ocrPrep(await ocrPage(pdf,n));pages[n-1]=tx;chars+=tx.replace(/\s/g,'').length;ocrPages.push(n)}catch(e){console.warn(e);ocrError=e.message||String(e);break}if(/(?:^|\n)\s*(?:3\s*[.．]|SECTION\s*3\b)\s*(?:구성|성분|Composition)/i.test(pages[n-1]))break}}
+ return {text:M.cleanPages(pages)+'\n',pdf,truncated:readPages<pdf.numPages,readPages,chars,ocr:ocrPages,ocrError,scan:chars<Math.max(40,readPages*15)};}catch(e){await pdf.destroy();throw e}
 }
+// ---------- 사진 PDF 글자 읽기(OCR, tesseract.js · 한국어+영어). 필요할 때만 불러옴 ----------
+let ocrEngine=null;
+function loadScript(src){return new Promise((ok,no)=>{const el=document.createElement('script');el.src=src;el.onload=ok;el.onerror=()=>no(Error('글자 읽기(OCR) 파일을 불러오지 못했습니다.'));document.head.append(el)})}
+function ocrWorker(){if(ocrEngine)return ocrEngine;const abs=p=>new URL(p,location.href).href;ocrEngine=(async()=>{if(!globalThis.Tesseract)await loadScript('vendor/tesseract/tesseract.min.js');const w=await Tesseract.createWorker('kor+eng',1,{workerPath:abs('vendor/tesseract/worker.min.js'),corePath:abs('vendor/tesseract/core/'),langPath:abs('vendor/tesseract/lang'),gzip:true});await w.setParameters({tessedit_pageseg_mode:'6',preserve_interword_spaces:'1'});return w})();ocrEngine.catch(()=>{ocrEngine=null});return ocrEngine}
+// 약 300dpi로 그려서 읽음(긴 변 최대 3600px)
+async function ocrPage(pdf,n){const page=await pdf.getPage(n),v=page.getViewport({scale:1}),scale=Math.min(300/72,3600/Math.max(v.width,v.height)),c=document.createElement('canvas');await renderPage(pdf,n,c,scale);try{const w=await ocrWorker();return (await w.recognize(c)).data.text}finally{c.width=c.height=0}}
 const ms=t=>Math.round(performance.now()-t);
-function summaryInfo(d,r){if(r.scan)return '텍스트가 거의 없는 PDF(스캔·이미지로 판단) · '+r.readPages+'쪽 확인\nOCR을 지원하지 않아 내용을 읽지 않았습니다. ‘원본 파일 열기’로 원문을 보며 직접 입력하세요.';const f=d.extracted?.fields||{},miss=[['name','제품명'],['supplier','공급자명'],['phone','전화번호'],['address','주소'],['signal','신호어']].filter(([k])=>!f[k]).map(x=>x[1]);if(!M.lines(d.hazards).length)miss.push('H 문구');if(!M.lines(d.precautions).length)miss.push('P 문구');return '좌표순 텍스트 분석 · '+r.readPages+'쪽 확인\n유해·위험 문구 '+M.lines(d.hazards).length+'개 / 예방조치 문구 '+M.lines(d.precautions).length+'개 / 원문 그림문자 '+d.pictos.length+'종'+(miss.length?'\n확인 필요(추출 못함): '+miss.join(', '):'')}
+function summaryInfo(d,r){if(r.scan)return '텍스트가 거의 없는 PDF(스캔·이미지로 판단) · '+r.readPages+'쪽 확인\nOCR을 지원하지 않아 내용을 읽지 않았습니다. ‘원본 파일 열기’로 원문을 보며 직접 입력하세요.';const f=d.extracted?.fields||{},miss=[['name','제품명'],['supplier','공급자명'],['phone','전화번호'],['address','주소'],['signal','신호어']].filter(([k])=>!f[k]).map(x=>x[1]);if(!M.lines(d.hazards).length)miss.push('H 문구');if(!M.lines(d.precautions).length)miss.push('P 문구');return (r.ocr?.length?'사진으로 된 '+r.ocr.join('·')+'쪽은 OCR로 읽음 — 사진 글자 읽기는 틀릴 수 있으니 원문과 꼭 대조하세요(특히 제품명·전화번호처럼 한글과 영문·숫자가 섞인 곳).'+(d.ocrPolished?' 깨진 문구 '+d.ocrPolished+'개는 같은 코드의 고시 문구로 바로잡음.':'')+(d.ocrSuspect?.length?' 글자가 깨졌을 수 있는 문구: '+d.ocrSuspect.join(', ')+'.':'')+'\n':'')+(r.ocrError?'사진으로 된 쪽 OCR 실패('+r.ocrError+')\n':'')+'좌표순 텍스트 분석 · '+r.readPages+'쪽 확인\n유해·위험 문구 '+M.lines(d.hazards).length+'개 / 예방조치 문구 '+M.lines(d.precautions).length+'개 / 원문 그림문자 '+d.pictos.length+'종'+(miss.length?'\n확인 필요(추출 못함): '+miss.join(', '):'')}
 async function analyzePictos(d,r){const info=sourceDocs.get(d.id),visual=[],errors=[],pages=Math.min(3,r.readPages);let tr=0,tv=0;
  try{for(let n=1;n<=pages;n++){if(!sourceDocs.has(d.id))return;if(d.id===current)setProgress('그림문자 이미지 분석 중… '+n+'/'+pages+'쪽 (입력은 계속할 수 있습니다)');try{let s=performance.now();const c=await pageCanvas(d.id,info,n);tr+=performance.now()-s;s=performance.now();const found=await identifyAsync(c);tv+=performance.now()-s;visual.push(...found.map(x=>({...x,page:n})))}catch(e){errors.push(e.message)}}}
  finally{dropPages(d.id);if(sourceDocs.has(d.id)){sourceDocs.get(d.id).pdf.destroy();sourceDocs.delete(d.id)}if(d.id===current)setProgress('')}
@@ -174,9 +183,9 @@ async function analyzePictos(d,r){const info=sourceDocs.get(d.id),visual=[],erro
  if(d.id!==current)return;$('analysisInfo').textContent=d.analysisInfo;$('noPictos').checked=d.noPictos;if(d.pictos.join()!==before){unapprove();renderNow();if(layoutOverflow())autoFit(true)}else render()}
 async function upload(files){if(busy){toast('현재 작업이 끝난 뒤 업로드해주세요.');return}busy=true;try{for(const f of files){if(!/\.pdf$/i.test(f.name)||f.size>30*1024*1024){toast(f.name+': PDF 30MB 이하만 지원합니다.');continue}$('status').textContent=f.name+' 읽는 중…';try{
  let t=performance.now();const r=await pdfText(f),tText=ms(t);t=performance.now();
- const d=r.scan?Object.assign(M.blank(),{raw:r.text,extracted:{hazards:[],precautions:[],pictosText:[],pictosImage:[],pictosUncertain:[],signal:'',signalRaw:'',scan:true,fields:{}}}):M.parse(r.text);
+ const d=r.scan?Object.assign(M.blank(),{raw:r.text,extracted:{hazards:[],precautions:[],pictosText:[],pictosImage:[],pictosUncertain:[],signal:'',signalRaw:'',scan:true,fields:{}}}):M.parse(r.text,{ocr:r.ocr.length>0});
  d.source=f.name;const prev=active();if(prev?.size)d.size={...prev.size};d.analysisInfo=summaryInfo(d,r)+'\n그림문자 이미지 분석 대기 중… (텍스트 결과를 먼저 표시)';sourceDocs.set(d.id,{pdf:r.pdf});sourceFiles.set(d.id,URL.createObjectURL(f));docs.push(d);load(d.id);
- if(r.scan)$('status').textContent=f.name+': 글자를 읽을 수 없는 PDF입니다(스캔·이미지). OCR이 없어 내용을 추출하지 않았습니다. 원본 파일을 열어 직접 입력하세요.';
+ if(r.scan)$('status').textContent=f.name+': 글자를 읽을 수 없는 PDF입니다(스캔·이미지).'+(r.ocrError?' 사진 글자 읽기(OCR)도 실패했습니다('+r.ocrError+').':'')+' 원본 파일을 열어 직접 입력하세요.';
  else{const miss=summaryInfo(d,r).split('확인 필요(추출 못함): ')[1];$('status').textContent='추출 완료 · '+(d.name||f.name)+(miss?' · 확인 필요: '+miss:'')+' · 모든 값은 원문과 대조하세요.';renderNow();if(layoutOverflow())autoFit(true)}save();
  console.info('[MSDS 시간] '+f.name+' · 글자 추출 '+tText+'ms · 분석·미리보기 '+ms(t)+'ms');analyzePictos(d,r).catch(e=>console.warn(e));
  }catch(e){setProgress('');$('status').textContent=f.name+' 처리 실패: '+e.message}}}finally{busy=false;$('files').value=''}}
