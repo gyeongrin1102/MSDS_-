@@ -45,7 +45,7 @@ function parse(raw,opt){opt=opt||{};
  const d=blank();d.raw=String(raw);const t=String(raw).replace(/\r/g,'').replace(/\f/g,'\n').replace(/[\t  ]+/g,' ').replace(/^\s*\d+\s*\/\s*\d+\s*$/gm,'').replace(/^\s*(?:page|페이지)?\s*\d+\s*(?:of|\/)\s*\d+\s*(?:page|페이지|쪽)?\s*$/gim,'').replace(/^\s*([가-힣])\s*\.\s*/gm,'$1. ');
  const first=section(t,1)||t,second=section(t,2)||section2Fallback(t);const get=(src,pattern)=>{const rows=src.split('\n');const re=new RegExp('^(?:[-•○●]\\s*)?(?:(?:[가-마]|[a-hA-H])[.)]\\s*)?(?:'+pattern+')\\s*(?:[:：]\\s*)?(.*)$','i');for(let i=0;i<rows.length;i++){const m=rows[i].trim().match(re);if(!m)continue;let v=m[1].trim();if(!v){v=(rows.slice(i+1).find(x=>x.trim())||'').trim()}v=v.replace(/^[-•]\s*/,'').trim();if(NOT_VALUE.test(v)||v.length>150)return '';return v}return ''};
  d.name=get(first,'제품\\s*명|물질\\s*명|상품\\s*명|제품의?\\s*명칭|제품\\s*식별자|화학\\s*제품\\s*명|Product\\s*(?:name|identifier)|Trade\\s*name');
- d.supplier=get(first,'회사\\s*명|공급자\\s*명|제조자\\s*명|제조\\s*업체\\s*명|Company\\s*name');
+ d.supplier=get(first,'(?:제조|공급)?\\s*회사\\s*명|공급자\\s*명|제조자\\s*명|제조\\s*업체\\s*명|Company\\s*name');
  d.address=get(first,'주\\s*소|Address');
  d.phone=get(first,'긴급\\s*(?:전화\\s*번호|연락처)|전화\\s*번호|Emergency\\s*(?:telephone|phone)(?:\\s*number)?').replace(/^(?:TEL|전화)\s*[:：]\s*/i,'').split(/[,;]?\s*FAX\s*[:：]/i)[0].replace(/[,;]\s*$/,'').trim();
  const sig=get(second,'신호\\s*어|Signal\\s*word'),hasD=/(?:^|[^가-힣A-Za-z])(?:위험|Danger)(?![가-힣A-Za-z])/i.test(' '+sig),hasW=/(?:^|[^가-힣A-Za-z])(?:경고|Warning)(?![가-힣A-Za-z])/i.test(' '+sig);
